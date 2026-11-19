@@ -30,8 +30,9 @@ env:
   SOURCE_URL: https://cnb.cool/zls_nmtx/sohaha/zuno
   RELEASE_PUBLIC_BASE_URL: https://releases.73zls.com/zuno
   # Rolling GitHub release mirror: the same binaries, changelog and manifest
-  # the R2 bucket serves, republished under one fixed release that is
-  # overwritten on every run.
+  # the R2 bucket serves, published under one fixed release whose existing
+  # assets are replaced in place on every run. Assets from older runs are left
+  # untouched, so a release page accumulates every version it has published.
   GITHUB_RELEASE_TAG: zuno-releases
   GITHUB_RELEASE_NAME: Zuno Releases
   R2_BUCKET: releases
@@ -623,16 +624,6 @@ jobs:
               --title "$NAME" --notes-file "$notes_file" \
               --target "$GITHUB_SHA" --latest
           fi
-
-          # Drop assets that no longer belong to this release (for example the
-          # previous version's ZIPs) before uploading the new set.
-          while read -r asset || [[ -n "$asset" ]]; do
-            [[ -n "$asset" ]] || continue
-            if [[ ! -f "$gh_dir/$asset" ]]; then
-              printf '  delete asset %s\n' "$asset"
-              gh release delete-asset "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes >/dev/null || true
-            fi
-          done < <(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
 
           # Binaries and docs first, latest.json last: a client reading the
           # manifest can never see an entry whose asset is not uploaded yet.
