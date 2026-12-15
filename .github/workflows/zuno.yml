@@ -632,7 +632,7 @@ jobs:
             echo "no GitHub release assets to upload"
             exit 1
           }
-          gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY"
           gh release upload "$TAG" "$gh_dir/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
           echo "Published GitHub release: $release_url"
 
@@ -644,6 +644,15 @@ jobs:
         run: |
           set -euo pipefail
           release_dir="${RUNNER_TEMP}/release-publish"
+          current_manifest_url="$RELEASE_PUBLIC_BASE_URL/latest.json"
+          previous_manifest="${RUNNER_TEMP}/previous-latest.json"
+
+          if curl --fail --silent --show-error --location "$current_manifest_url" > "$previous_manifest"; then
+            echo "Loaded previous manifest from $current_manifest_url"
+          else
+            rm -f "$previous_manifest"
+            echo "No previous manifest found; publishing fresh prefix"
+          fi
 
           content_type() {
             case "$1" in
@@ -666,4 +675,20 @@ jobs:
               --remote --file "$file" --content-type "$ct" >/dev/null
           done
 
-          echo "R2 upload complete; existing versioned assets are kept."
+          if [[ -f "$previous_manifest" ]]; then
+            mapfile -t old_assets < <(jq -r '.assets[]?.name // empty' "$previous_manifest")
+            mapfile -t new_assets < <(find "$release_dir" -maxdepth 1 -type f -printf '%f\n' | sort)
+            for asset in "${old_assets[@]}"; do
+              keep=0
+              for current in "${new_assets[@]}"; do
+                if [[ "$asset" == "$current" ]]; then
+                  keep=1
+                  break
+                fi
+              done
+              if [[ "$keep" -eq 0 ]]; then
+                printf '  delete %s/%s\n' "$R2_PREFIX" "$asset"
+                wrangler r2 object delete "$R2_BUCKET/$R2_PREFIX/$asset" --remote >/dev/null 2>&1 || true
+              fi
+            done
+          fi
