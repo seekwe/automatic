@@ -589,7 +589,13 @@ jobs:
             echo "no release ZIPs found in $publish_dir"
             exit 1
           }
-          cp "$publish_dir/CHANGELOG.md" "$publish_dir/changelog.json" "$gh_dir/"
+          # The rolling release keeps every version's assets, so a fixed
+          # name would collide from the second publish on: `gh release upload`
+          # refuses to overwrite without --clobber, and --clobber would delete
+          # the previous version's copy. Version the docs like the ZIPs; the
+          # R2 copy below keeps the plain names the landing page reads.
+          cp "$publish_dir/CHANGELOG.md" "$gh_dir/zuno-v${VERSION}-CHANGELOG.md"
+          cp "$publish_dir/changelog.json" "$gh_dir/zuno-v${VERSION}-changelog.json"
           cp "$publish_dir"/*.zip "$gh_dir/"
 
           # The release body always carries the entry for the version being
@@ -611,7 +617,7 @@ jobs:
             echo
             echo "**下载 / Download:** ${release_url}"
             echo
-            echo "资产说明：安装包 ZIP、\`CHANGELOG.md\`、\`changelog.json\`，以及 \`latest.json\`（其中下载地址已指向本仓库的 release 资产）。"
+            echo "资产说明：安装包 ZIP、\`zuno-v${VERSION}-CHANGELOG.md\`、\`zuno-v${VERSION}-changelog.json\`，以及 \`latest.json\`（其中下载地址已指向本仓库的 release 资产）。"
           } > "$notes_file"
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
