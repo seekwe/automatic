@@ -17,6 +17,15 @@ on:
         required: true
         type: string
         description: Release version, for example 0.0.1 or 0.0.1-rc.1.
+      part:
+        required: false
+        type: choice
+        default: both
+        options:
+          - both
+          - host
+          - client
+        description: "Which part to build: host (host + daemon), client, or both."
 
 permissions:
   contents: read
@@ -39,6 +48,7 @@ jobs:
       source_ref: ${{ steps.payload.outputs.source_ref }}
       source_sha: ${{ steps.source.outputs.source_sha }}
       version: ${{ steps.payload.outputs.version }}
+      part: ${{ steps.payload.outputs.part }}
     steps:
       - name: Resolve payload
         id: payload
@@ -47,8 +57,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_SOURCE_REF: ${{ github.event.client_payload.source_ref }}
           DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+          DISPATCH_PART: ${{ github.event.client_payload.part }}
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PART: ${{ inputs.part }}
           PUSH_REF_NAME: ${{ github.ref_name }}
           PUSH_REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -57,6 +69,7 @@ jobs:
           if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
             source_ref="${DISPATCH_SOURCE_REF:-main}"
             version="${DISPATCH_VERSION:-}"
+            part="${DISPATCH_PART:-both}"
           elif [[ "$EVENT_NAME" == "push" ]]; then
             [[ "$PUSH_REF_TYPE" == "tag" ]] || {
               echo "unsupported push ref type: $PUSH_REF_TYPE"
@@ -64,9 +77,11 @@ jobs:
             }
             source_ref="$PUSH_REF_NAME"
             version="${PUSH_REF_NAME#v}"
+            part="both"
           else
             source_ref="$INPUT_SOURCE_REF"
             version="$INPUT_VERSION"
+            part="${INPUT_PART:-both}"
           fi
 
           if [[ "$source_ref" =~ ^https://cnb\.cool/zls_nmtx/sohaha/zova/-/commit/([0-9a-f]{40})/?$ ]]; then
@@ -84,10 +99,18 @@ jobs:
             echo "invalid version: $version"
             exit 1
           }
+          case "$part" in
+            both|host|client) ;;
+            *)
+              echo "invalid part: $part (both|host|client)"
+              exit 1
+              ;;
+          esac
 
           {
             echo "source_ref=$source_ref"
             echo "version=$version"
+            echo "part=$part"
           } >> "$GITHUB_OUTPUT"
 
       - name: Resolve source SHA
@@ -129,6 +152,7 @@ jobs:
 
   build-daemons:
     needs: resolve
+    if: needs.resolve.outputs.part == 'both' || needs.resolve.outputs.part == 'host'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -181,6 +205,7 @@ jobs:
 
   build-host:
     needs: [resolve, build-daemons]
+    if: needs.resolve.outputs.part == 'both' || needs.resolve.outputs.part == 'host'
     strategy:
       fail-fast: false
       matrix:
@@ -305,6 +330,7 @@ jobs:
 
   build-client:
     needs: resolve
+    if: needs.resolve.outputs.part == 'both' || needs.resolve.outputs.part == 'client'
     strategy:
       fail-fast: false
       matrix:
@@ -326,6 +352,7 @@ jobs:
     env:
       SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
       ZOVA_DESKTOP_VERSION: ${{ needs.resolve.outputs.version }}
+      ZOVA_CLIENT_VERSION: ${{ needs.resolve.outputs.version }}
       ZOVA_HOST_UPSTREAM: https://github.com/seekwe/automatic
       ZOVA_DESKTOP_TARGET: ${{ matrix.target }}
       DESKTOP: ${{ matrix.artifact }}
@@ -407,6 +434,13 @@ jobs:
 
   publish:
     needs: [resolve, build-daemons, build-host, build-client]
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      (needs.build-daemons.result == 'success' || needs.build-daemons.result == 'skipped') &&
+      (needs.build-host.result == 'success' || needs.build-host.result == 'skipped') &&
+      (needs.build-client.result == 'success' || needs.build-client.result == 'skipped') &&
+      (needs.build-host.result == 'success' || needs.build-client.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -422,19 +456,12 @@ jobs:
           set -euo pipefail
           ls -lah "${RUNNER_TEMP}/artifacts"
 
-      - name: Build checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${RUNNER_TEMP}/artifacts"
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
-
       - name: Publish GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve.outputs.version }}
+          PART: ${{ needs.resolve.outputs.part }}
           TAG: zova-releases
           NAME: Zova Releases
         run: |
@@ -442,9 +469,14 @@ jobs:
           dir="${RUNNER_TEMP}/artifacts"
           notes_file="${RUNNER_TEMP}/notes.md"
           {
-            echo "Zova release bundle (host + client)."
+            case "$PART" in
+              host) echo "Zova release bundle (host only)." ;;
+              client) echo "Zova release bundle (client only)." ;;
+              *) echo "Zova release bundle (host + client)." ;;
+            esac
             echo
             echo "- Version: v${VERSION}"
+            echo "- Part: ${PART}"
             echo "- Source: ${{ env.SOURCE_URL }}"
             echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           } > "$notes_file"
@@ -458,3 +490,19 @@ jobs:
           mapfile -t uploads < <(find "$dir" -maxdepth 1 -type f -print | sort)
           gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           echo "Published GitHub release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: Refresh checksums for all release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: zova-releases
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/all-assets"
+          mkdir -p "${RUNNER_TEMP}/all-assets"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "${RUNNER_TEMP}/all-assets" --clobber
+          cd "${RUNNER_TEMP}/all-assets"
+          rm -f SHA256SUMS
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
