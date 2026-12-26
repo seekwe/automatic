@@ -31,14 +31,20 @@ permissions:
   contents: read
 
 concurrency:
+  # One version's two parts (host, client) publish to the same release: the second waits
+  # for the first instead of cancelling it.
   group: ${{ github.workflow }}-${{ inputs.version || github.event.client_payload.version || github.ref_name || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   SOURCE_URL: https://cnb.cool/zls_nmtx/sohaha/zova
-  GITHUB_RELEASE_TAG: zova-releases
-  GITHUB_RELEASE_NAME: Zova Releases
+  # R2 is the mirror every download falls back to (packages/releases/src/mirror.ts):
+  # it holds the newest version only, while GitHub keeps every v<version> release.
+  # File names are the same on both ends, so only the base changes.
+  RELEASE_PUBLIC_BASE_URL: https://releases.73zls.com/zova
+  R2_BUCKET: releases
+  R2_PREFIX: zova
   ZOVA_HOST_UPSTREAM: https://github.com/seekwe/automatic
 
 jobs:
@@ -462,11 +468,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve.outputs.version }}
           PART: ${{ needs.resolve.outputs.part }}
-          TAG: zova-releases
-          NAME: Zova Releases
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/artifacts"
+          tag="v${VERSION}"
           notes_file="${RUNNER_TEMP}/notes.md"
           {
             case "$PART" in
@@ -478,31 +483,115 @@ jobs:
             echo "- Version: v${VERSION}"
             echo "- Part: ${PART}"
             echo "- Source: ${{ env.SOURCE_URL }}"
-            echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+            echo
+            echo "下载先看这里，取不到再回落到 ${RELEASE_PUBLIC_BASE_URL}（只保留最新版）。"
+            echo "Downloads try this release first and fall back to ${RELEASE_PUBLIC_BASE_URL}, which keeps the newest version only."
           } > "$notes_file"
 
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$NAME" --notes-file "$notes_file" --latest
+          # A version with a `-` is a pre-release, and GitHub's Latest is only ever a full release.
+          case "$VERSION" in
+            *-*) mark=(--prerelease --latest=false) ;;
+            *) mark=(--prerelease=false --latest) ;;
+          esac
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "Zova v${VERSION}" --notes-file "$notes_file" "${mark[@]}"
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$NAME" --notes-file "$notes_file" --target "$GITHUB_SHA" --latest
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Zova v${VERSION}" --notes-file "$notes_file" --target "$GITHUB_SHA" "${mark[@]}"
           fi
 
           mapfile -t uploads < <(find "$dir" -maxdepth 1 -type f -print | sort)
-          gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          echo "Published GitHub release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          gh release upload "$tag" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Published GitHub release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
 
       - name: Refresh checksums for all release assets
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: zova-releases
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
+          tag="v${VERSION}"
           rm -rf "${RUNNER_TEMP}/all-assets"
           mkdir -p "${RUNNER_TEMP}/all-assets"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "${RUNNER_TEMP}/all-assets" --clobber
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "${RUNNER_TEMP}/all-assets" --clobber
           cd "${RUNNER_TEMP}/all-assets"
           rm -f SHA256SUMS
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$tag" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Wrangler CLI
+        run: npm install --global wrangler
+
+      - name: Publish the newest version to R2
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/r2"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          # The whole release, not just this run's part: the mirror is one flat tree of
+          # the newest version's files, published the same way by host and client runs.
+          # A part that runs first prunes the other part's files from the previous version
+          # until that part's own run puts them back; the mirror is only the fallback, and
+          # the versioned GitHub release keeps them the whole time.
+          gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$dir" --clobber
+
+          previous="${RUNNER_TEMP}/previous-SHA256SUMS"
+          if curl -fsSL --max-time 20 "$RELEASE_PUBLIC_BASE_URL/SHA256SUMS" -o "$previous"; then
+            echo "Loaded the file list of what R2 holds now: $RELEASE_PUBLIC_BASE_URL/SHA256SUMS"
+          else
+            rm -f "$previous"
+            echo "No list on R2 yet; publishing this version fresh"
+          fi
+
+          content_type() {
+            case "$1" in
+              *.json) printf 'application/json' ;;
+              *.gz) printf 'application/gzip' ;;
+              *SHA256SUMS) printf 'text/plain' ;;
+              *) printf 'application/octet-stream' ;;
+            esac
+          }
+
+          echo "Uploading to s3://$R2_BUCKET/$R2_PREFIX/"
+          for file in "$dir"/*; do
+            [[ -f "$file" ]] || continue
+            key="$(basename "$file")"
+            printf '  put %s/%s\n' "$R2_PREFIX" "$key"
+            wrangler r2 object put "$R2_BUCKET/$R2_PREFIX/$key" \
+              --remote --file "$file" --content-type "$(content_type "$key")" >/dev/null
+          done
+
+          # Only the newest version stays: R2's own SHA256SUMS names what it held before,
+          # so any file this version no longer has goes, and nothing else does.
+          if [[ -f "$previous" ]]; then
+            mapfile -t kept < <(awk 'NF { print $NF }' "$dir/SHA256SUMS" | sort -u)
+            while read -r name; do
+              [[ -n "$name" ]] || continue
+              keep=0
+              for current in "${kept[@]}"; do
+                if [[ "$name" == "$current" ]]; then
+                  keep=1
+                  break
+                fi
+              done
+              if [[ "$keep" -eq 0 ]]; then
+                printf '  delete %s/%s\n' "$R2_PREFIX" "$name"
+                wrangler r2 object delete "$R2_BUCKET/$R2_PREFIX/$name" --remote >/dev/null 2>&1 || true
+              fi
+            done < <(awk 'NF { print $NF }' "$previous" | sort -u)
+          fi
+
+          echo "Published to $RELEASE_PUBLIC_BASE_URL/"
