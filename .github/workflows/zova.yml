@@ -549,8 +549,11 @@ jobs:
           gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$dir" --clobber
 
           previous="${RUNNER_TEMP}/previous-SHA256SUMS"
-          if curl -fsSL --max-time 20 "$RELEASE_PUBLIC_BASE_URL/SHA256SUMS" -o "$previous"; then
-            echo "Loaded the file list of what R2 holds now: $RELEASE_PUBLIC_BASE_URL/SHA256SUMS"
+          # 直接从 R2 读，不走 $RELEASE_PUBLIC_BASE_URL：那里有 2 小时的边缘缓存，刚发布的清单
+          # 拿不到，上一版的 404 却会一直命中，删旧文件的逻辑就整段失效（实测发生过）。
+          if wrangler r2 object get "$R2_BUCKET/$R2_PREFIX/SHA256SUMS" \
+            --remote --file "$previous" >/dev/null 2>&1 && [[ -s "$previous" ]]; then
+            echo "Loaded the file list of what R2 holds now: $R2_BUCKET/$R2_PREFIX/SHA256SUMS"
           else
             rm -f "$previous"
             echo "No list on R2 yet; publishing this version fresh"
