@@ -462,6 +462,60 @@ jobs:
           set -euo pipefail
           ls -lah "${RUNNER_TEMP}/artifacts"
 
+      # 更新日志要从提交标题里挑，所以得看得见从上一版到这一版的整段历史：不要 blob 的历史
+      # （实测 1 秒、7.7 MB），只检出 `scripts/release-notes.ts` 一个文件（连同 package.json
+      # 给 bun 版本）。措辞与挑选规则全在那个脚本里，这里不写一份。
+      - name: Fetch the notes tool from the zova source
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/note-src"
+          basic_auth_token="$(printf 'cnb:%s' "$CNB_TOKEN" | base64 | tr -d '\n')"
+          rm -rf "$src"
+          git init -q "$src"
+          # 鉴权头逐次给，不写进库的配置：后面的稀疏检出懒取 blob 时也要带上它。
+          git_src() {
+            git -C "$src" -c credential.helper= -c core.askPass= \
+              -c "http.extraHeader=AUTHORIZATION: basic ${basic_auth_token}" "$@"
+          }
+          git_src fetch --filter=blob:none --no-tags "$SOURCE_URL" "$SOURCE_SHA"
+          git_src sparse-checkout init --no-cone
+          git_src sparse-checkout set /package.json /scripts/release-notes.ts
+          git_src checkout -q FETCH_HEAD
+          [[ "$(git -C "$src" rev-parse HEAD)" == "$SOURCE_SHA" ]]
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: ${{ runner.temp }}/note-src/package.json
+
+      # 一份文件资产（`release-notes.md`），正文里也带上它：这是应用里「更新内容」的原文，
+      # 也是 R2 镜像上同名的那份文件（`packages/releases/src/mirror.ts`）。
+      - name: Write the release notes file
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/note-src"
+          # 那份 SHA 上可能还没有能拼变更节的脚本（早于它的一次重发）：没有就不写日志
+          # 文件，不拦发布。
+          if ! grep -q -- '--history' "$src/scripts/release-notes.ts" 2>/dev/null; then
+            echo "::notice::$SOURCE_SHA has no release-notes.ts with --history: publishing without a notes file."
+            exit 0
+          fi
+          bun "$src/scripts/release-notes.ts" \
+            --history "$SOURCE_SHA" --version "$VERSION" --cwd "$src" \
+            -o "${RUNNER_TEMP}/release-notes.md"
+          if [[ -s "${RUNNER_TEMP}/release-notes.md" ]]; then
+            cp "${RUNNER_TEMP}/release-notes.md" "${RUNNER_TEMP}/artifacts/release-notes.md"
+          else
+            echo "No user-visible change to list: the release carries no release-notes.md."
+          fi
+
       - name: Publish GitHub release
         shell: bash
         env:
@@ -473,6 +527,7 @@ jobs:
           dir="${RUNNER_TEMP}/artifacts"
           tag="v${VERSION}"
           notes_file="${RUNNER_TEMP}/notes.md"
+          changes="${RUNNER_TEMP}/release-notes.md"
           {
             case "$PART" in
               host) echo "Zova release bundle (host only)." ;;
@@ -484,10 +539,17 @@ jobs:
             echo "- Part: ${PART}"
             echo "- Source: ${{ env.SOURCE_URL }}"
             echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          } > "$notes_file"
+
+          if [[ -s "$changes" ]]; then
+            { echo; cat "$changes"; } >> "$notes_file"
+          fi
+
+          {
             echo
             echo "下载先看这里，取不到再回落到 ${RELEASE_PUBLIC_BASE_URL}（只保留最新版）。"
             echo "Downloads try this release first and fall back to ${RELEASE_PUBLIC_BASE_URL}, which keeps the newest version only."
-          } > "$notes_file"
+          } >> "$notes_file"
 
           # A version with a `-` is a pre-release, and GitHub's Latest is only ever a full release.
           case "$VERSION" in
@@ -563,6 +625,7 @@ jobs:
             case "$1" in
               *.json) printf 'application/json' ;;
               *.gz) printf 'application/gzip' ;;
+              *.md) printf 'text/markdown; charset=utf-8' ;;
               *SHA256SUMS) printf 'text/plain' ;;
               *) printf 'application/octet-stream' ;;
             esac
