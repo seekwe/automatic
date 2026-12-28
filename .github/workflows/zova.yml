@@ -219,12 +219,18 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-24.04
             exe: ""
+            bun_target: ""
+          # Cross-compiled on Linux ARM64: Bun's bun-darwin-arm64 output is ad hoc linker-signed,
+          # so no macOS runner/codesign is needed, and we stop queueing for scarce macOS machines.
+          # Smoke execution stays on the native linux-x64 leg; this leg verifies the Mach-O instead.
           - platform: darwin-arm64
-            runner: macos-latest
+            runner: ubuntu-24.04-arm
             exe: ""
+            bun_target: bun-darwin-arm64
           - platform: windows-x64
             runner: windows-latest
             exe: ".exe"
+            bun_target: ""
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     defaults:
@@ -296,9 +302,11 @@ jobs:
         working-directory: build-src
         env:
           ZOVA_DAEMON_DIST: ${{ runner.temp }}/daemons
+          ZOVA_HOST_TARGET: ${{ matrix.bun_target }}
         run: bun apps/zova/scripts/build-host.ts
 
       - name: Smoke test host
+        if: matrix.bun_target == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -311,6 +319,22 @@ jobs:
             echo "::error::--version says '$actual', not '$expected'."
             exit 1
           fi
+
+      - name: Verify cross-compiled host
+        if: matrix.bun_target != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="${GITHUB_WORKSPACE}/build-src/apps/zova/out/host/$HOST"
+          python3 - "$file" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read(32)
+          magic = struct.unpack_from('<I', d)[0]
+          # Mach-O arm64 thin (feedfacf) or fat (cafebabe/bebafeca) — bun emits thin arm64.
+          if magic not in (0xfeedfacf, 0xcafebabe, 0xbebafeca):
+              raise SystemExit(f'unexpected Mach-O magic {hex(magic)} for {sys.argv[1]}')
+          print('mach-o magic', hex(magic))
+          PY
 
       - name: Collect host artifact
         shell: bash
