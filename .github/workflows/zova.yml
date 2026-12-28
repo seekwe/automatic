@@ -318,6 +318,10 @@ jobs:
           set -euo pipefail
           mkdir -p "${GITHUB_WORKSPACE}/release-out"
           cp "${GITHUB_WORKSPACE}/build-src/apps/zova/out/host/$HOST" "${GITHUB_WORKSPACE}/release-out/$ASSET"
+          # 主机自己下的那一份是 `.gz`（小一半，见 build-src 的 docs/release.md），裸文件留一个
+          # 过渡周期：旧的主机只认它。传上去了还要能解回来，就是这份资产。
+          gzip -9n -c "${GITHUB_WORKSPACE}/release-out/$ASSET" > "${GITHUB_WORKSPACE}/release-out/$ASSET.gz"
+          gzip -dc "${GITHUB_WORKSPACE}/release-out/$ASSET.gz" | cmp - "${GITHUB_WORKSPACE}/release-out/$ASSET"
 
       - name: Describe host build (linux only)
         if: matrix.platform == 'linux-x64'
