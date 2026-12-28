@@ -561,6 +561,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ env.GITHUB_RELEASE_TAG }}
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/r2"
@@ -570,8 +571,8 @@ jobs:
           # the newest version's files, published the same way by host and client runs.
           # A part that runs first prunes the other part's files from the previous version
           # until that part's own run puts them back; the mirror is only the fallback, and
-          # the versioned GitHub release keeps them the whole time.
-          gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$dir" --clobber
+          # the rolling GitHub release keeps them the whole time.
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$dir" --clobber
 
           previous="${RUNNER_TEMP}/previous-SHA256SUMS"
           # 直接从 R2 读，不走 $RELEASE_PUBLIC_BASE_URL：那里有 2 小时的边缘缓存，刚发布的清单
