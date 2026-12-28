@@ -39,10 +39,13 @@ concurrency:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   SOURCE_URL: https://cnb.cool/zls_nmtx/sohaha/zova
-  # R2 is the mirror every download falls back to (packages/releases/src/mirror.ts):
-  # it holds the newest version only, while GitHub keeps every v<version> release.
+  # R2 is the mirror every download falls back to (packages/releases/src/mirror.ts).
   # File names are the same on both ends, so only the base changes.
   RELEASE_PUBLIC_BASE_URL: https://releases.73zls.com/zova
+  # Rolling GitHub release: one fixed release whose assets are replaced in place on
+  # every publish, so updates and downloads use a stable URL.
+  GITHUB_RELEASE_TAG: zova-releases
+  GITHUB_RELEASE_NAME: Zova Releases
   R2_BUCKET: releases
   R2_PREFIX: zova
   ZOVA_HOST_UPSTREAM: https://github.com/seekwe/automatic
@@ -496,10 +499,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve.outputs.version }}
           PART: ${{ needs.resolve.outputs.part }}
+          TAG: ${{ env.GITHUB_RELEASE_TAG }}
+          NAME: ${{ env.GITHUB_RELEASE_NAME }}
         run: |
           set -euo pipefail
           dir="${RUNNER_TEMP}/artifacts"
-          tag="v${VERSION}"
           notes_file="${RUNNER_TEMP}/notes.md"
           {
             case "$PART" in
@@ -511,44 +515,37 @@ jobs:
             echo "- Version: v${VERSION}"
             echo "- Part: ${PART}"
             echo "- Source: ${{ env.SOURCE_URL }}"
-            echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+            echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
             echo
             echo "下载先看这里，取不到再回落到 ${RELEASE_PUBLIC_BASE_URL}（只保留最新版）。"
             echo "Downloads try this release first and fall back to ${RELEASE_PUBLIC_BASE_URL}, which keeps the newest version only."
           } > "$notes_file"
 
-          # A version with a `-` is a pre-release, and GitHub's Latest is only ever a full release.
-          case "$VERSION" in
-            *-*) mark=(--prerelease --latest=false) ;;
-            *) mark=(--prerelease=false --latest) ;;
-          esac
-
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "Zova v${VERSION}" --notes-file "$notes_file" "${mark[@]}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$NAME" --notes-file "$notes_file" --latest
           else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Zova v${VERSION}" --notes-file "$notes_file" --target "$GITHUB_SHA" "${mark[@]}"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$NAME" --notes-file "$notes_file" --target "$GITHUB_SHA" --latest
           fi
 
           mapfile -t uploads < <(find "$dir" -maxdepth 1 -type f -print | sort)
-          gh release upload "$tag" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          echo "Published GitHub release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Published GitHub release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
       - name: Refresh checksums for all release assets
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ env.GITHUB_RELEASE_TAG }}
         run: |
           set -euo pipefail
-          tag="v${VERSION}"
           rm -rf "${RUNNER_TEMP}/all-assets"
           mkdir -p "${RUNNER_TEMP}/all-assets"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "${RUNNER_TEMP}/all-assets" --clobber
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "${RUNNER_TEMP}/all-assets" --clobber
           cd "${RUNNER_TEMP}/all-assets"
           rm -f SHA256SUMS
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$tag" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
 
       - uses: actions/setup-node@v4
         with:
