@@ -1,0 +1,30 @@
+name: Rerun failed Zova jobs
+
+on:
+  workflow_run:
+    workflows:
+      - Build Zova Release
+    types:
+      - completed
+
+jobs:
+  rerun-failed:
+    # Runner acquisition/capacity failures show up as ordinary failures. Retry a few times
+    # automatically; real build failures will fail again quickly and stop at the attempt cap.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Rerun failed jobs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          echo "rerun failed jobs for $REPO run $RUN_ID (attempt $ATTEMPT -> next)"
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
