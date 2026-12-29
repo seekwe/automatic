@@ -449,6 +449,16 @@ jobs:
             flatpak install --user --noninteractive -y flathub org.gnome.Platform//49 org.gnome.Sdk//49
           fi
 
+      - name: Install Inno Setup
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            Write-Host "Inno Setup already installed"
+          } else {
+            choco install innosetup --no-progress -y
+          }
+
       - name: Build desktop client
         working-directory: build-src
         run: bun scripts/nsh-client.ts package:${{ matrix.target }}
@@ -461,6 +471,14 @@ jobs:
           found=$(find "${GITHUB_WORKSPACE}/build-src/apps/client/dist" -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.flatpak' \) | head -n 1)
           [[ -n "$found" ]] || { echo "no desktop artifact found"; exit 1; }
           cp "$found" "${GITHUB_WORKSPACE}/release-out/${DESKTOP}"
+          setup=$(find "${GITHUB_WORKSPACE}/build-src/apps/client/dist" -type f -name '*-setup.exe' | head -n 1)
+          if [[ -n "$setup" ]]; then
+            if [[ "$DESKTOP" == *.zip ]]; then
+              cp "$setup" "${GITHUB_WORKSPACE}/release-out/${DESKTOP%.zip}-setup.exe"
+            else
+              cp "$setup" "${GITHUB_WORKSPACE}/release-out/"
+            fi
+          fi
 
       - name: Upload client package
         uses: actions/upload-artifact@v4
