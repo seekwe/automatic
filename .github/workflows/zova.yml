@@ -392,6 +392,14 @@ jobs:
       ZOVA_CLIENT_VERSION: ${{ needs.resolve.outputs.version }}
       ZOVA_HOST_UPSTREAM: https://github.com/seekwe/automatic
       ZOVA_DESKTOP_TARGET: ${{ matrix.target }}
+      # Desktop self-update: GitHub manifest is primary; mirror is fallback when configured.
+      # Defaults are only applied when the signing public key is configured, because
+      # nsh-client requires URL+public key together.
+      ZOVA_CLIENT_UPDATE_URL: ${{ vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY && (vars.ZOVA_CLIENT_UPDATE_URL || format('https://github.com/{0}/releases/download/zova-releases/desktop-latest.json', github.repository)) || '' }}
+      ZOVA_CLIENT_UPDATE_CHANNELS: ${{ vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY && (vars.ZOVA_CLIENT_UPDATE_CHANNELS || format('stable=https://github.com/{0}/releases/download/zova-releases/desktop-latest.json', github.repository)) || '' }}
+      ZOVA_CLIENT_UPDATE_MIRROR_URL: ${{ vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY && (vars.ZOVA_CLIENT_UPDATE_MIRROR_URL || format('{0}/desktop-latest-mirror.json', vars.RELEASE_PUBLIC_BASE_URL || 'https://releases.73zls.com/zova')) || '' }}
+      ZOVA_CLIENT_UPDATE_MIRROR_CHANNELS: ${{ vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY && (vars.ZOVA_CLIENT_UPDATE_MIRROR_CHANNELS || format('stable={0}/desktop-latest-mirror.json', vars.RELEASE_PUBLIC_BASE_URL || 'https://releases.73zls.com/zova')) || '' }}
+      ZOVA_CLIENT_UPDATE_PUBLIC_KEY: ${{ vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY || '' }}
       DESKTOP: ${{ matrix.artifact }}
     steps:
       - run: git config --global core.autocrlf false
@@ -548,6 +556,113 @@ jobs:
           mapfile -t uploads < <(find "$dir" -maxdepth 1 -type f -print | sort)
           gh release upload "$TAG" "${uploads[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           echo "Published GitHub release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: Fetch source for update manifests
+        if: vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY != ''
+        shell: bash
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -euo pipefail
+          src="${RUNNER_TEMP}/notes-src"
+          basic_auth_token="$(printf 'cnb:%s' "$CNB_TOKEN" | base64 | tr -d '\n')"
+          rm -rf "$src"
+          git init "$src"
+          git -C "$src" \
+            -c credential.helper= \
+            -c core.askPass= \
+            -c "http.extraHeader=AUTHORIZATION: basic ${basic_auth_token}" \
+            fetch --depth=1 "$SOURCE_URL" "$SOURCE_SHA"
+          git -C "$src" checkout --force FETCH_HEAD
+          [[ "$(git -C "$src" rev-parse HEAD)" == "$SOURCE_SHA" ]]
+
+      - name: Read the NSH version for update manifests
+        if: vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY != ''
+        id: nsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < "${RUNNER_TEMP}/notes-src/.nsh_version")
+          [[ -n "$version" ]] || { echo "::error::.nsh_version is empty"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: native-shell/setup-nsh@v1
+        if: vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY != ''
+        with:
+          version: ${{ steps.nsh.outputs.version }}
+
+      - name: Install source deps for update manifests
+        if: vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/notes-src"
+          bun install --frozen-lockfile --ignore-scripts
+
+      - name: Build desktop update manifests
+        if: vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ env.GITHUB_RELEASE_TAG }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          UPDATE_KEY: ${{ secrets.ZOVA_CLIENT_UPDATE_KEY }}
+          ZOVA_CLIENT_VERSION: ${{ needs.resolve.outputs.version }}
+          ZOVA_CLIENT_UPDATE_PUBLIC_KEY: ${{ vars.ZOVA_CLIENT_UPDATE_PUBLIC_KEY }}
+          ZOVA_CLIENT_UPDATE_URL: https://github.com/${{ github.repository }}/releases/download/zova-releases/desktop-latest.json
+          ZOVA_CLIENT_UPDATE_CHANNELS: stable=https://github.com/${{ github.repository }}/releases/download/zova-releases/desktop-latest.json
+          ZOVA_CLIENT_UPDATE_MIRROR_URL: ${{ env.RELEASE_PUBLIC_BASE_URL }}/desktop-latest-mirror.json
+          ZOVA_CLIENT_UPDATE_MIRROR_CHANNELS: stable=${{ env.RELEASE_PUBLIC_BASE_URL }}/desktop-latest-mirror.json
+        run: |
+          set -euo pipefail
+          if [[ -z "${UPDATE_KEY:-}" ]]; then
+            echo "::notice::ZOVA_CLIENT_UPDATE_KEY not set; skipping desktop update manifest."
+            exit 0
+          fi
+          rm -rf "${RUNNER_TEMP}/all-assets"
+          mkdir -p "${RUNNER_TEMP}/all-assets" "$RUNNER_TEMP/manifest-primary" "$RUNNER_TEMP/manifest-mirror"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "${RUNNER_TEMP}/all-assets" --clobber
+          shopt -s nullglob
+          archives=()
+          for f in \
+            "${RUNNER_TEMP}/all-assets/Zova-"*"-macos-"*.dmg \
+            "${RUNNER_TEMP}/all-assets/Zova-"*"-macos-"*.zip \
+            "${RUNNER_TEMP}/all-assets/Zova-"*"-linux-"*.tar.gz \
+            "${RUNNER_TEMP}/all-assets/Zova-"*"-windows-"*.zip \
+            "${RUNNER_TEMP}/all-assets/Zova-"*"-windows-"*-setup.exe; do
+            [[ -f "$f" ]] && archives+=("$f")
+          done
+          if [[ ${#archives[@]} -eq 0 ]]; then
+            echo "No desktop update archives found; skipping manifest."
+            exit 0
+          fi
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          args=()
+          if [[ -s "$notes_file" ]]; then args+=(--notes "$notes_file"); fi
+          keys=$(mktemp -d)
+          printf '%s\n' "$UPDATE_KEY" > "$keys/update.secret"
+          bun "${RUNNER_TEMP}/notes-src/scripts/nsh-client.ts" update-manifest "${archives[@]}" "${args[@]}" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/" \
+            -o "$RUNNER_TEMP/manifest-primary" --key "$keys/update.secret"
+          ZOVA_CLIENT_UPDATE_URL="${ZOVA_CLIENT_UPDATE_MIRROR_URL}" \
+          ZOVA_CLIENT_UPDATE_CHANNELS="${ZOVA_CLIENT_UPDATE_MIRROR_CHANNELS}" \
+          ZOVA_CLIENT_UPDATE_MIRROR_URL="" \
+          ZOVA_CLIENT_UPDATE_MIRROR_CHANNELS="" \
+          bun "${RUNNER_TEMP}/notes-src/scripts/nsh-client.ts" update-manifest "${archives[@]}" "${args[@]}" \
+            --base-url "${RELEASE_PUBLIC_BASE_URL}/" \
+            -o "$RUNNER_TEMP/manifest-mirror" --key "$keys/update.secret"
+          rm -rf "$keys"
+          cp "$RUNNER_TEMP/manifest-primary/latest.json" "$RUNNER_TEMP/all-assets/desktop-latest.json"
+          cp "$RUNNER_TEMP/manifest-primary/latest.json.sig" "$RUNNER_TEMP/all-assets/desktop-latest.json.sig"
+          cp "$RUNNER_TEMP/manifest-mirror/latest.json" "$RUNNER_TEMP/all-assets/desktop-latest-mirror.json"
+          cp "$RUNNER_TEMP/manifest-mirror/latest.json.sig" "$RUNNER_TEMP/all-assets/desktop-latest-mirror.json.sig"
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/all-assets/desktop-latest.json" \
+            "$RUNNER_TEMP/all-assets/desktop-latest.json.sig" \
+            "$RUNNER_TEMP/all-assets/desktop-latest-mirror.json" \
+            "$RUNNER_TEMP/all-assets/desktop-latest-mirror.json.sig" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Desktop update manifests uploaded."
 
       - name: Refresh checksums for all release assets
         shell: bash
