@@ -540,11 +540,6 @@ jobs:
             echo
             echo "- Version: v${VERSION}"
             echo "- Part: ${PART}"
-            echo "- Source: ${{ env.SOURCE_URL }}"
-            echo "- Release page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
-            echo
-            echo "下载先看这里，取不到再回落到 ${RELEASE_PUBLIC_BASE_URL}（只保留最新版）。"
-            echo "Downloads try this release first and fall back to ${RELEASE_PUBLIC_BASE_URL}, which keeps the newest version only."
           } > "$notes_file"
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
